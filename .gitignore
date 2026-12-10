@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+cache/
+config.json
+test_result.png
+debug/
+build/
+dist/
+share/AramAugmentTier.exe
+*.zip
+*.spec
