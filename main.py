@@ -72,6 +72,71 @@ def log_failures(failures, band, champ):
             print(f"[디버그 저장 실패] {e}")
 
 
+class GameRecorder:
+    """게임 중 증강 화면을 자동 저장 (나중에 인식 확인용). debug/game_날짜시간/ 에 화면 + log.txt."""
+
+    MAX_SHOTS = 80
+
+    def __init__(self):
+        self.dir = None
+        self.count = 0
+        self.last_sig = None
+        self.pending = None  # (저장할 시각, 설명)
+
+    def new_game(self, champ):
+        self.dir = os.path.join(DEBUG_DIR, time.strftime("game_%Y%m%d_%H%M%S") + f"_{champ}")
+        self.count = 0
+        self.last_sig = None
+        self.pending = None
+
+    def note(self, sig, desc, delay=0.8):
+        """화면 결과가 바뀌면 잠시 뒤(배지가 그려진 다음) 저장 예약."""
+        if self.dir is None or sig == self.last_sig:
+            return
+        self.last_sig = sig
+        self.pending = (time.time() + delay, desc)
+
+    def tick(self, grab):
+        if self.pending and time.time() >= self.pending[0]:
+            desc = self.pending[1]
+            self.pending = None
+            self.save(grab, desc)
+
+    def save(self, grab, desc):
+        if self.dir is None or self.count >= self.MAX_SHOTS:
+            return
+        try:
+            img = grab()
+        except Exception as e:
+            print(f"[기록] 화면 캡처 실패: {e}")
+            return
+        self.count += 1
+        name = time.strftime("%H%M%S") + f"_{self.count:02d}.png"
+        path, log = os.path.join(self.dir, name), os.path.join(self.dir, "log.txt")
+
+        def job():  # PNG 저장은 무거워서 뒤에서
+            try:
+                os.makedirs(self.dir, exist_ok=True)
+                img.save(path, compress_level=1)
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(f"{name}\t{desc}\n")
+            except Exception as e:
+                print(f"[기록] 저장 실패: {e}")
+        threading.Thread(target=job, daemon=True).start()
+
+
+def describe(found, results, ok, n_cards):
+    """기록용 한 줄: 카드별 읽은 글자 -> 이름(티어 점수)."""
+    from opgg import TIER_LABELS
+    parts = []
+    for (x, text), (_, name, info) in zip(found, results):
+        if name and info:
+            parts.append(f"[{x:.0f}] '{text}' -> {name} ({TIER_LABELS.get(info['tier'], '?')} {info['performance']:.0f})")
+        else:
+            parts.append(f"[{x:.0f}] '{text}' -> ?")
+    return f"카드 {n_cards}장 {'표시함' if ok else '표시 안 함(일치 부족)'} | " + " | ".join(parts)
+
+
 class Worker(threading.Thread):
     """백그라운드: 챔피언 확인 -> op.gg 데이터 -> 화면 인식 -> 결과를 큐로 전달."""
 
@@ -83,6 +148,8 @@ class Worker(threading.Thread):
         self.stop_flag = threading.Event()
         self.reload_flag = threading.Event()
         self.refresh_flag = threading.Event()
+        self.capture_flag = threading.Event()  # 단축키로 지금 화면 저장
+        self.rec = GameRecorder()
         self.status = "시작 중"
         self._fresh = None  # (op.gg 키, 최신 데이터) - 백그라운드 갱신 결과
         self._ingame = None  # 게임 중 구석에 띄울 글자
@@ -145,7 +212,22 @@ class Worker(threading.Thread):
         misses = 0
         showing = False
 
+        def grab_full():
+            from PIL import Image
+            shot = detector._sct.grab({"left": int(geo.x), "top": int(geo.y),
+                                       "width": int(geo.w), "height": int(geo.h)})
+            return Image.frombytes("RGB", shot.size, shot.rgb)
+
         while not self.stop_flag.is_set():
+            if self.cfg.get("record_games", True):
+                if self.capture_flag.is_set():
+                    self.capture_flag.clear()
+                    if self.rec.dir is None:
+                        self.rec.new_game(champ or "nochamp")
+                    st = "증강 화면으로 인식 중" if showing else "증강 화면으로 인식 안 됨"
+                    self.rec.save(grab_full, f"[수동 저장] {st}")
+                    self.q.put(("toast", "화면 저장함"))
+                self.rec.tick(grab_full)
             if self.reload_flag.is_set():
                 self.reload_flag.clear()
                 geo = Geometry(self.cfg, detector.monitors())
@@ -183,6 +265,8 @@ class Worker(threading.Thread):
                     champ = c
                     augments, matcher = {}, None
                     self._cur_key = None
+                    if c:
+                        self.rec.new_game(c)
                     self.q.put(("build", None))
                     if champ:
                         opgg_key = self.data.champion_key(champ)
@@ -239,6 +323,9 @@ class Worker(threading.Thread):
             failures = []
             results, matched, best = match_results(found, matcher, augments, self.cfg["match_threshold"], failures)
             ok = matched >= 2 or (matched == 1 and best >= 0.85)
+            if self.cfg.get("record_games", True):
+                sig = (detector.card_count, ok, tuple(n for _, n, _ in results))
+                self.rec.note(sig, describe(found, results, ok, detector.card_count))
             if ok:
                 if failures:
                     log_failures(failures, getattr(detector, "last_band", None), champ)
@@ -289,6 +376,8 @@ class App:
         self._build_manual = False   # 단축키로 직접 켬
         self._build_suppress = False  # 자동 표시 중 단축키로 숨김
         self._hotkey = None
+        self._capture_hotkey = None
+        self._toast_until = 0
 
     def start(self):
         self.worker.start()
@@ -314,6 +403,12 @@ class App:
         if self.cfg.get("show_build", True) and self.cfg.get("build_hotkey"):
             self._hotkey = Hotkey(self.cfg["build_hotkey"], lambda: self.q.put(("toggle_build", None)))
             self._hotkey.start()
+        if self._capture_hotkey:
+            self._capture_hotkey.stop()
+            self._capture_hotkey = None
+        if self.cfg.get("record_games", True) and self.cfg.get("capture_hotkey"):
+            self._capture_hotkey = Hotkey(self.cfg["capture_hotkey"], self.worker.capture_flag.set)
+            self._capture_hotkey.start()
 
     def _build_auto_visible(self):
         me = self._me
@@ -361,6 +456,8 @@ class App:
         if self.cfg["show_status"]:
             if self._ingame:
                 status = self._ingame
+                if self._toast_until > now:
+                    status += " · 화면 저장함"
             elif self._startup_until > now:
                 status = "증강 티어 켜짐 · 게임 대기 중"
         panel = self._build_panel(self.cfg) if self._build_visible() else None
@@ -399,6 +496,10 @@ class App:
                     if was_auto and not self._build_auto_visible():
                         self._build_suppress = False  # 다음 자동 표시 때는 다시 보이게
                     self._render()
+                elif kind == "toast":
+                    self._toast_until = time.time() + 2
+                    self._render()
+                    self.root.after(2100, self._render)
                 elif kind == "toggle_build":
                     self._toggle_build()
                 elif kind == "geometry":
@@ -456,6 +557,8 @@ class App:
         self.worker.stop_flag.set()
         if self._hotkey:
             self._hotkey.stop()
+        if self._capture_hotkey:
+            self._capture_hotkey.stop()
         if self.tray:
             self.tray.stop()
         self.root.destroy()

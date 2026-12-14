@@ -55,6 +55,10 @@ DEFAULTS = {
     "build_y": 52,
     "build_size": 1.0,            # 패널 크기 배율
 
+    # 게임 기록 (인식 확인용): 증강 화면이 뜰 때마다 debug/game_*/ 에 화면 저장
+    "record_games": True,
+    "capture_hotkey": "F10",      # 누르면 지금 화면 저장 (증강 화면인데 티어가 안 뜰 때)
+
     # 동작
     "scan_interval_ms": 350,      # 화면 읽는 간격
     "match_threshold": 0.6,       # 이름 일치 기준 (낮출수록 관대)
