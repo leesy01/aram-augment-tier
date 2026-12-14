@@ -465,21 +465,27 @@ class App:
 def run_test(image_path, champ_key, out_path):
     from PIL import Image, ImageDraw, ImageFont
 
-    from detector import AugmentDetector, Geometry
+    from detector import AugmentDetector, Geometry, ImageScreen
     from overlay import badge_text
 
     cfg = config_mod.load()
     pil = Image.open(image_path).convert("RGB")
-    w, h = pil.size
-    geo = Geometry(dict(cfg, auto_resolution=False, game_x=0, game_y=0, game_width=w, game_height=h), [])
-    x1, y1 = geo.to_screen(cfg["title_left"], cfg["title_top"])
-    x2, y2 = geo.to_screen(cfg["title_right"], cfg["title_bottom"])
-    band = pil.crop((int(x1), int(y1), int(x2), int(y2)))
+    screen = ImageScreen(pil)
+    geo = Geometry(dict(cfg, auto_resolution=False, game_x=0, game_y=0,
+                        game_width=pil.width, game_height=pil.height), screen.monitors)
 
     det = AugmentDetector(cfg)
+    det._sct = screen  # 실제 앱과 같은 scan() 경로로 이미지에서 읽기
     t = time.time()
-    found = [(cx + cfg["title_left"], text) for cx, text in det.detect_image(band, geo.s)]
+    found = det.scan(geo)
     dt = time.time() - t
+    if found is None:
+        print("증강 선택 화면이 아님 (카드 테두리가 안 보임) → 실제 앱에서도 아무것도 표시 안 함")
+        return
+    print(f"증강 선택 화면 인식: 카드 {det.card_count}장")
+    band = det.last_band
+    x1, y1 = geo.to_screen(det.last_left, cfg["title_top"])
+    x2, y2 = x1 + band.width, y1 + band.height
     data = OpggData(CACHE_DIR, cfg["cache_hours"])
     augments = data.get_augments(champ_key)
     matcher = AugmentMatcher(augments.keys())

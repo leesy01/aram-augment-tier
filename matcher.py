@@ -35,14 +35,15 @@ class AugmentMatcher:
 
     def match(self, text, threshold=0.6):
         """가장 비슷한 증강체 이름과 점수(0~1). 기준 미달이면 (None, score)."""
-        q = to_jamo(normalize(text))
+        norm = normalize(text)
+        q = to_jamo(norm)
         if len(q) < 3:
             return None, 0.0
         scored = []
         for name, j in self.entries:
             score = SequenceMatcher(None, q, j, autojunk=False).ratio()
-            # 제목이 잘려서 앞부분만 읽혔을 때를 대비 (약간 감점)
-            if len(q) < len(j):
+            # 제목이 잘려서 앞부분만 읽혔을 때를 대비 (약간 감점). 한 글자만 읽힌 건 너무 애매해서 제외
+            if len(q) < len(j) and len(norm) >= 2:
                 pre = SequenceMatcher(None, q, j[:len(q)], autojunk=False).ratio() * 0.9
                 score = max(score, pre)
             scored.append((score, name))
