@@ -5,6 +5,7 @@ import tkinter as tk
 from opgg import TIER_COLORS, TIER_LABELS
 
 TRANSPARENT = "#010203"
+_KEY_RGB = (1, 2, 3)  # TRANSPARENT와 같은 색
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -53,24 +54,26 @@ class Overlay:
         self.geo = geo
         self.win.geometry(f"{int(geo.w)}x{int(geo.h)}+{int(geo.x)}+{int(geo.y)}")
 
+    def _art(self, kind, *args):
+        """PIL로 그린 배지/글씨를 투명색 창용 PhotoImage로 (같은 건 재사용)."""
+        key = (kind,) + args
+        if key not in self._icons:
+            from PIL import ImageTk
+
+            import badge_art
+            img = badge_art.render_badge(*args) if kind == "badge" else badge_art.render_label(*args)
+            self._icons[key] = ImageTk.PhotoImage(badge_art.keyed(img, _KEY_RGB), master=self.win)
+        return self._icons[key]
+
     def _draw_badge(self, cx, cy, letter, color, sub, name, size):
         c = self.canvas
-        w, h = 46 * size, 52 * size
-        # op.gg 배지 모양 (아래가 뾰족한 방패)
-        pts = [cx - w / 2, cy - h / 2, cx + w / 2, cy - h / 2,
-               cx + w / 2, cy + h * 0.28, cx, cy + h / 2, cx - w / 2, cy + h * 0.28]
-        c.create_polygon(pts, fill=color, outline="#111111", width=max(1, int(2 * size)))
-        c.create_text(cx, cy - h * 0.05, text=letter, fill="white",
-                      font=("Malgun Gothic", int(20 * size), "bold"))
+        size = round(size, 2)  # 크기가 조금씩 달라도 같은 그림 재사용
+        img = self._art("badge", letter, color, size)
+        c.create_image(cx, cy, image=img)
         extra = [t for t in (sub, name) if t]
         if extra:
-            txt = "  ".join(extra)
-            ty = cy + h / 2 + 12 * size
-            tid = c.create_text(cx, ty, text=txt, fill="white", font=("Malgun Gothic", int(10 * size), "bold"))
-            bx = c.bbox(tid)
-            if bx:
-                r = c.create_rectangle(bx[0] - 4, bx[1] - 2, bx[2] + 4, bx[3] + 2, fill="#111111", outline="")
-                c.tag_lower(r, tid)
+            lab = self._art("label", "  ".join(extra), size)
+            c.create_image(cx, cy + img.height() / 2 + 2 * size, image=lab, anchor="n")
 
     def _draw_status(self, text, cfg):
         """화면 구석에 작게 '켜져 있음' 표시."""

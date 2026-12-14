@@ -463,7 +463,7 @@ class App:
 
 # ---------------- 테스트 모드 ----------------
 def run_test(image_path, champ_key, out_path):
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     from detector import AugmentDetector, Geometry, ImageScreen
     from overlay import badge_text
@@ -495,19 +495,14 @@ def run_test(image_path, champ_key, out_path):
         tier = badge_text(info, True)
         print(f"  x={x:.0f}  읽은 글자='{text}'  ->  {name}  {tier[0]} {tier[2]}")
 
+    from badge_art import render_badge
     d = ImageDraw.Draw(pil)
-    try:
-        font = ImageFont.truetype("malgunbd.ttf", int(20 * geo.s))
-    except Exception:
-        font = ImageFont.load_default()
     d.rectangle([x1, y1, x2, y2], outline="#00ff00")
     for x, name, info in results:
         sx, sy = geo.to_screen(x, cfg["badge_y"])
         letter, color, _ = badge_text(info, False)
-        bw, bh = 46 * geo.s * cfg["badge_size"], 52 * geo.s * cfg["badge_size"]
-        d.polygon([(sx - bw / 2, sy - bh / 2), (sx + bw / 2, sy - bh / 2), (sx + bw / 2, sy + bh * .28),
-                   (sx, sy + bh / 2), (sx - bw / 2, sy + bh * .28)], fill=color, outline="#111111")
-        d.text((sx, sy - bh * .05), letter, fill="white", font=font, anchor="mm")
+        b = render_badge(letter, color, round(geo.s * cfg["badge_size"], 2))
+        pil.paste(b, (round(sx - b.width / 2), round(sy - b.height / 2)), b)
     pil.save(out_path)
     print(f"결과 이미지: {out_path}")
 
