@@ -85,7 +85,8 @@ class OcrReader:
         loop = getattr(self, "_loop", None)
         if loop is None or loop.is_closed():
             loop = self._loop = asyncio.new_event_loop()
-        return loop.run_until_complete(self._recognize(img))
+        # 글자 인식이 끝나지 않고 매달리면 작업 전체가 멈추므로 5초 넘으면 포기 (그 화면은 다음 차례에 다시 읽음)
+        return loop.run_until_complete(asyncio.wait_for(self._recognize(img), 5))
 
 
 class AugmentDetector:

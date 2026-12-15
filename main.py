@@ -48,6 +48,31 @@ def match_results(found, matcher, augments, threshold, failures=None):
 
 
 DEBUG_DIR = os.path.join(APP_DIR, "debug")
+
+
+def log_error(where):
+    """오류 내용을 debug/errors.txt 에 남긴다 (pythonw 로 켜면 화면에 안 보이므로)."""
+    import traceback
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        with open(os.path.join(DEBUG_DIR, "errors.txt"), "a", encoding="utf-8") as f:
+            f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {where}\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
+
+
+def _thread_excepthook(args):
+    import traceback
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        with open(os.path.join(DEBUG_DIR, "errors.txt"), "a", encoding="utf-8") as f:
+            f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} 스레드 {args.thread.name if args.thread else '?'} 죽음\n"
+                    + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)) + "\n")
+    except Exception:
+        pass
+
+
+threading.excepthook = _thread_excepthook
 _logged_failures = set()
 
 
@@ -155,6 +180,7 @@ class Worker(threading.Thread):
         self._ingame = None  # 게임 중 구석에 띄울 글자
         self._cur_key = None  # 지금 게임의 op.gg 챔피언 키
         self._me = None
+        self.beat = time.time()  # 반복할 때마다 갱신 — 오래 멈추면 화면 쪽에서 새 작업으로 바꾼다
 
     def _refresh_async(self, opgg_key):
         def job():
@@ -219,125 +245,133 @@ class Worker(threading.Thread):
             return Image.frombytes("RGB", shot.size, shot.rgb)
 
         while not self.stop_flag.is_set():
-            if self.cfg.get("record_games", True):
-                if self.capture_flag.is_set():
-                    self.capture_flag.clear()
-                    if self.rec.dir is None:
-                        self.rec.new_game(champ or "nochamp")
-                    st = "증강 화면으로 인식 중" if showing else "증강 화면으로 인식 안 됨"
-                    self.rec.save(grab_full, f"[수동 저장] {st}")
-                    self.q.put(("toast", "화면 저장함"))
-                self.rec.tick(grab_full)
-            if self.reload_flag.is_set():
-                self.reload_flag.clear()
-                geo = Geometry(self.cfg, detector.monitors())
-                self.q.put(("geometry", geo))
-            if self.refresh_flag.is_set():
-                self.refresh_flag.clear()
-                if opgg_key:
-                    self._refresh_async(opgg_key)
+            self.beat = time.time()
+            try:
+                if self.cfg.get("record_games", True):
+                    if self.capture_flag.is_set():
+                        self.capture_flag.clear()
+                        if self.rec.dir is None:
+                            self.rec.new_game(champ or "nochamp")
+                        st = "증강 화면으로 인식 중" if showing else "증강 화면으로 인식 안 됨"
+                        self.rec.save(grab_full, f"[수동 저장] {st}")
+                        self.q.put(("toast", "화면 저장함"))
+                    self.rec.tick(grab_full)
+                if self.reload_flag.is_set():
+                    self.reload_flag.clear()
+                    geo = Geometry(self.cfg, detector.monitors())
+                    self.q.put(("geometry", geo))
+                if self.refresh_flag.is_set():
+                    self.refresh_flag.clear()
+                    if opgg_key:
+                        self._refresh_async(opgg_key)
 
-            # 백그라운드에서 받은 최신 데이터로 교체
-            fresh = self._fresh
-            if fresh and fresh[0] == opgg_key:
-                self._fresh = None
-                augments = fresh[1]
-                matcher = AugmentMatcher(augments.keys())
-                print(f"[op.gg] {opgg_key} 최신 티어로 갱신 완료")
-                last_champ_check = 0  # 상태 표시 갱신
+                # 백그라운드에서 받은 최신 데이터로 교체
+                fresh = self._fresh
+                if fresh and fresh[0] == opgg_key:
+                    self._fresh = None
+                    augments = fresh[1]
+                    matcher = AugmentMatcher(augments.keys())
+                    print(f"[op.gg] {opgg_key} 최신 티어로 갱신 완료")
+                    last_champ_check = 0  # 상태 표시 갱신
 
-            now = time.time()
-            if now - last_champ_check > (1 if champ else 3):
-                last_champ_check = now
-                # 게임 시작 직후 구간이 끝나면 게임 시간은 더 물어볼 필요 없음
-                early_over = bool(champ and self._me and not self._me["early"])
-                me = get_me(need_time=not early_over)
-                c = me["champ"] if me else None
-                state = None
-                if me:
-                    early = (not early_over and me["game_time"] is not None
-                             and me["game_time"] < self.cfg.get("build_early_seconds", 90))
-                    state = {"dead": me["dead"], "items": tuple(me["items"]), "early": early}
-                if state != self._me:
-                    self._me = state
-                    self.q.put(("me", state))
-                if c != champ:
-                    champ = c
-                    augments, matcher = {}, None
-                    self._cur_key = None
-                    if c:
-                        self.rec.new_game(c)
-                    self.q.put(("build", None))
-                    if champ:
-                        opgg_key = self.data.champion_key(champ)
-                        cached = self.data.get_cached(opgg_key)
-                        if cached and self.cfg.get("refresh_every_game", True):
-                            # 저장된 데이터로 바로 시작하고, 최신 데이터는 뒤에서 받기
-                            augments = cached
-                            self._refresh_async(opgg_key)
+                now = time.time()
+                if now - last_champ_check > (1 if champ else 3):
+                    last_champ_check = now
+                    # 게임 시작 직후 구간이 끝나면 게임 시간은 더 물어볼 필요 없음
+                    early_over = bool(champ and self._me and not self._me["early"])
+                    me = get_me(need_time=not early_over)
+                    c = me["champ"] if me else None
+                    state = None
+                    if me:
+                        early = (not early_over and me["game_time"] is not None
+                                 and me["game_time"] < self.cfg.get("build_early_seconds", 90))
+                        state = {"dead": me["dead"], "items": tuple(me["items"]), "early": early}
+                    if state != self._me:
+                        self._me = state
+                        self.q.put(("me", state))
+                    if c != champ:
+                        champ = c
+                        augments, matcher = {}, None
+                        self._cur_key = None
+                        if c:
+                            self.rec.new_game(c)
+                        self.q.put(("build", None))
+                        if champ:
+                            opgg_key = self.data.champion_key(champ)
+                            cached = self.data.get_cached(opgg_key)
+                            if cached and self.cfg.get("refresh_every_game", True):
+                                # 저장된 데이터로 바로 시작하고, 최신 데이터는 뒤에서 받기
+                                augments = cached
+                                self._refresh_async(opgg_key)
+                            else:
+                                self.set_status(f"{champ} 데이터 받는 중...")
+                                augments = self.data.get_augments(
+                                    opgg_key, force=self.cfg.get("refresh_every_game", True))
+                                new_key = self.data.champion_key(champ)  # 챔피언 목록이 갱신됐을 수 있음
+                                if new_key != opgg_key:
+                                    opgg_key = new_key
+                                    augments = augments or self.data.get_augments(opgg_key)
+                            matcher = AugmentMatcher(augments.keys()) if augments else None
+                            self._cur_key = opgg_key
+                            if self.cfg.get("show_build", True):
+                                self._load_build_async(opgg_key, self.data.champion_display_name(champ))
                         else:
-                            self.set_status(f"{champ} 데이터 받는 중...")
-                            augments = self.data.get_augments(
-                                opgg_key, force=self.cfg.get("refresh_every_game", True))
-                            new_key = self.data.champion_key(champ)  # 챔피언 목록이 갱신됐을 수 있음
-                            if new_key != opgg_key:
-                                opgg_key = new_key
-                                augments = augments or self.data.get_augments(opgg_key)
-                        matcher = AugmentMatcher(augments.keys()) if augments else None
-                        self._cur_key = opgg_key
-                        if self.cfg.get("show_build", True):
-                            self._load_build_async(opgg_key, self.data.champion_display_name(champ))
+                            opgg_key = None
+                    if champ:
+                        name = self.data.champion_display_name(champ)
+                        self.set_status(f"게임 중: {name} (증강체 {len(augments)}개)" if augments
+                                        else f"게임 중: {name} (op.gg 데이터 없음)")
+                        ingame = f"증강 티어 ON · {name}" if augments else f"증강 티어 · {name} (op.gg 데이터 없음)"
                     else:
-                        opgg_key = None
-                if champ:
-                    name = self.data.champion_display_name(champ)
-                    self.set_status(f"게임 중: {name} (증강체 {len(augments)}개)" if augments
-                                    else f"게임 중: {name} (op.gg 데이터 없음)")
-                    ingame = f"증강 티어 ON · {name}" if augments else f"증강 티어 · {name} (op.gg 데이터 없음)"
-                else:
-                    self.set_status("게임 대기 중")
-                    ingame = None
-                if ingame != self._ingame:
-                    self._ingame = ingame
-                    self.q.put(("ingame", ingame))
+                        self.set_status("게임 대기 중")
+                        ingame = None
+                    if ingame != self._ingame:
+                        self._ingame = ingame
+                        self.q.put(("ingame", ingame))
 
-            if not matcher:
+                if not matcher:
+                    if showing:
+                        self.q.put(("results", []))
+                        showing = False
+                    self.stop_flag.wait(1.0)
+                    continue
+
+                try:
+                    found = detector.scan(geo)
+                except Exception as e:
+                    print(f"[인식 오류] {e}")
+                    found = []
+                if found is None:  # 증강 선택 화면이 아님 (OCR 안 함)
+                    if showing:
+                        self.q.put(("results", []))
+                        showing = False
+                    misses = 0
+                    self.stop_flag.wait(self.cfg["scan_interval_ms"] / 1000)
+                    continue
+                failures = []
+                results, matched, best = match_results(found, matcher, augments, self.cfg["match_threshold"], failures)
+                ok = matched >= 2 or (matched == 1 and best >= 0.85)
+                if self.cfg.get("record_games", True):
+                    sig = (detector.card_count, ok, tuple(n for _, n, _ in results))
+                    self.rec.note(sig, describe(found, results, ok, detector.card_count))
+                if ok:
+                    if failures:
+                        log_failures(failures, getattr(detector, "last_band", None), champ)
+                    misses = 0
+                    self.q.put(("results", results))
+                    showing = True
+                else:
+                    misses += 1
+                    if showing and misses >= 2:
+                        self.q.put(("results", []))
+                        showing = False
+                self.stop_flag.wait(self.cfg["scan_interval_ms"] / 1000)
+            except Exception:  # 한 번 오류가 나도 멈추지 않고 계속 (전에는 여기서 스레드가 죽어 화면이 굳었음)
+                log_error("작업 반복 중 오류")
                 if showing:
                     self.q.put(("results", []))
                     showing = False
                 self.stop_flag.wait(1.0)
-                continue
-
-            try:
-                found = detector.scan(geo)
-            except Exception as e:
-                print(f"[인식 오류] {e}")
-                found = []
-            if found is None:  # 증강 선택 화면이 아님 (OCR 안 함)
-                if showing:
-                    self.q.put(("results", []))
-                    showing = False
-                misses = 0
-                self.stop_flag.wait(self.cfg["scan_interval_ms"] / 1000)
-                continue
-            failures = []
-            results, matched, best = match_results(found, matcher, augments, self.cfg["match_threshold"], failures)
-            ok = matched >= 2 or (matched == 1 and best >= 0.85)
-            if self.cfg.get("record_games", True):
-                sig = (detector.card_count, ok, tuple(n for _, n, _ in results))
-                self.rec.note(sig, describe(found, results, ok, detector.card_count))
-            if ok:
-                if failures:
-                    log_failures(failures, getattr(detector, "last_band", None), champ)
-                misses = 0
-                self.q.put(("results", results))
-                showing = True
-            else:
-                misses += 1
-                if showing and misses >= 2:
-                    self.q.put(("results", []))
-                    showing = False
-            self.stop_flag.wait(self.cfg["scan_interval_ms"] / 1000)
 
 
 def make_tray_icon():
@@ -378,6 +412,8 @@ class App:
         self._hotkey = None
         self._capture_hotkey = None
         self._toast_until = 0
+        self._quitting = False
+        self._last_restart = 0.0
 
     def start(self):
         self.worker.start()
@@ -475,7 +511,41 @@ class App:
         self.tray = pystray.Icon("aram_augment_tier", make_tray_icon(), "아수라장 증강체 티어", menu)
         self.tray.run_detached()
 
+    WORKER_STUCK_SECONDS = 90
+
     def _poll(self):
+        try:
+            self._poll_queue()
+        except Exception:
+            log_error("화면 갱신 중 오류")
+        try:
+            self._watchdog()
+        except Exception:
+            log_error("작업 감시 중 오류")
+        if not self._quitting:
+            self.root.after(100, self._poll)
+
+    def _watchdog(self):
+        """작업 스레드가 죽었거나 오래 멈췄으면: 떠 있는 배지 · 패널을 지우고 새 작업을 시작한다."""
+        w = self.worker
+        if w.stop_flag.is_set() or (w.is_alive() and time.time() - w.beat < self.WORKER_STUCK_SECONDS):
+            return
+        if time.time() - self._last_restart < 60:   # 켜자마자 또 죽으면 1분에 한 번만 다시 시도
+            return
+        self._last_restart = time.time()
+        why = "죽음" if not w.is_alive() else f"{time.time() - w.beat:.0f}초 멈춤"
+        with open(os.path.join(DEBUG_DIR, "errors.txt"), "a", encoding="utf-8") as f:
+            f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} 작업 스레드 {why} → 새로 시작\n\n")
+        self.worker = Worker(self.cfg, self.data, self.q)
+        self._results, self._ingame, self._build, self._me = [], None, None, None
+        self._build_manual = self._build_suppress = False
+        self._render()
+        self.worker.start()
+        self._start_hotkey()                    # 수동 저장 단축키가 새 작업을 가리키게
+        # 멈춘 쪽은 깨어나면 끝나게. 새 작업이 막 켜지는 순간 옛 작업이 끝나면 글자 인식(winrt)이 프로그램째 죽어서 10초 뒤에
+        self.root.after(10000, w.stop_flag.set)
+
+    def _poll_queue(self):
         try:
             while True:
                 kind, val = self.q.get_nowait()
@@ -528,7 +598,6 @@ class App:
         if self._startup_until and now > self._startup_until:
             self._startup_until = 0
             self._render()
-        self.root.after(100, self._poll)
 
     def _open_settings(self):
         from settings_window import SettingsWindow
@@ -554,6 +623,7 @@ class App:
         self._render()
 
     def _quit(self):
+        self._quitting = True
         self.worker.stop_flag.set()
         if self._hotkey:
             self._hotkey.stop()
